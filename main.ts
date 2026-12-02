@@ -329,6 +329,15 @@ const ALLOWED2 = Array.from({ length: 7 }, (_, i) => P2_MOVES.filter((m) => ALLO
 
 // Only permutations matter after entering phase two. Replay into reusable
 // buffers instead of allocating full cubie objects for every phase-one leaf.
+const rankBits=new Uint8Array(256);
+for(let i=1;i<256;i++)rankBits[i]=rankBits[i>>1]+(i&1);
+function rank8(p) {
+  let free=255, result=0;
+  for(let i=0;i<7;i++){
+    const bit=1<<p[i];result+=FACT[7-i]*rankBits[free&(bit-1)];free^=bit;
+  }
+  return result;
+}
 const replayCorners = [new Uint8Array(8), new Uint8Array(8)];
 const replayEdges = [new Uint8Array(12), new Uint8Array(12)];
 function solvePhase1Leaf(cube, depth, maxDepth) {
@@ -345,7 +354,7 @@ function solvePhase1Leaf(cube, depth, maxDepth) {
     for (let j = i + 1; j < 12; j++) if (e[j] < e[i]) before++;
     sp += before * FACT[11 - i];
   }
-  return solvePhase2(permEncode(c, 8), permEncode(e, 8), sp, maxDepth, depth);
+  return solvePhase2(rank8(c), rank8(e), sp, maxDepth, depth);
 }
 
 const path2Buf = new Int8Array(32);
@@ -760,7 +769,57 @@ for (const {k} of spareOrder) {
   spare -= initial - left;
 }
 
+// Bounded exact local rewrite: a sequence window can be replaced only by
+// an equal full cubie transformation with fewer moves.
+// Each character identifies the cubie AND orientation at one position.
+const cubieKey = (v) => String.fromCharCode(...v.cp.map((x,i)=>3*x+v.co[i]), ...v.ep.map((x,i)=>2*x+v.eo[i]));
+const oriented = (v) => ({
+  c:Uint8Array.from({length:24},(_,j)=>3*v.cp[j%8]+(v.co[j%8]+(j>>3))%3),
+  e:Uint8Array.from({length:24},(_,j)=>2*v.ep[j%12]+((v.eo[j%12]+(j>=12))&1)),
+});
+function multiplyKey(c,e,ci,ei) {
+  return String.fromCharCode(c[ci[0]],c[ci[1]],c[ci[2]],c[ci[3]],c[ci[4]],c[ci[5]],c[ci[6]],c[ci[7]],e[ei[0]],e[ei[1]],e[ei[2]],e[ei[3]],e[ei[4]],e[ei[5]],e[ei[6]],e[ei[7]],e[ei[8]],e[ei[9]],e[ei[10]],e[ei[11]]);
+}
+const suffix = new Map();
+const prefix = [];
+function buildRewriteIndex(c, path, last) {
+  const key = cubieKey(c);
+  const old = suffix.get(key);
+  if (!old || old.length > path.length) suffix.set(key, path);
+  if (path.length <= 3) prefix.push({path, ...oriented(inverseCube(c))});
+  if (path.length === 4) return;
+  for (const m of ALLOWED[last+1]) buildRewriteIndex(multiply(c, MOVE_CUBES[m]), [...path,m], MOVE_FACE[m]);
+}
+buildRewriteIndex(IDENTITY, [], -1);
+function rewrite(sol) {
+  sol = simplifySolution(sol);
+  for (let pass = 0; pass < 3; pass++) {
+    let changed = false;
+    outer: for (let size = 8; size >= 6; size--) for (let i = 0; i + size <= sol.length; i++) {
+      let target = IDENTITY;
+      for (let j = i; j < i + size; j++) target = multiply(target, MOVE_CUBES[sol[j]]);
+      const ci=target.cp.map((x,j)=>x+8*target.co[j]),ei=target.ep.map((x,j)=>x+12*target.eo[j]);
+      let shortest = size, patch = null;
+      for (const {path,c,e} of prefix) {
+        if (path.length >= shortest) continue;
+        const rest = suffix.get(multiplyKey(c,e,ci,ei));
+        if (rest && path.length + rest.length < shortest) {
+          shortest = path.length + rest.length;
+          patch = [...path,...rest];
+        }
+      }
+      if (patch) {
+        sol = simplifySolution([...sol.slice(0,i),...patch,...sol.slice(i+size)]);
+        changed = true;
+        break outer;
+      }
+    }
+    if (!changed) break;
+  }
+  return sol;
+}
+
 for (let k = 0; k < ids.length; k++) {
   mkdirSync(join(O, ids[k]), { recursive: true });
-  writeFileSync(join(O, ids[k], 'solution.txt'), simplifySolution(solutions[k]).map(moveName).join(' ') + '\n');
+  writeFileSync(join(O, ids[k], 'solution.txt'), rewrite(solutions[k]).map(moveName).join(' ') + '\n');
 }
