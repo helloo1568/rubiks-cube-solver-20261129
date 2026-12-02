@@ -99,6 +99,50 @@ function fromFacelets(s) {
 }
 
 // ---------------------------------------------------------------------------
+// Whole-cube rotations, used as extra solver views: a rotated cube's two-phase decomposition uses
+// a different slice (the UD slice of the rotated frame is another physical slice of the cube), so
+// its length floor differs. A view is built on facelet geometry: every facelet gets a 3D point and
+// outward normal from its face's frame; a rotation permutes facelets, the centres' new colours give
+// a relabelling that puts the centres back in place, and faceBack maps a rotated-frame face back to
+// the original face a solution's moves must be re-expressed in.
+// ---------------------------------------------------------------------------
+const FACE_FRAMES = [
+  (r, c) => [[c - 1, 1, r - 1], [0, 1, 0]],   // U: its bottom row borders F
+  (r, c) => [[1, 1 - r, 1 - c], [1, 0, 0]],   // R: its left column borders F
+  (r, c) => [[c - 1, 1 - r, 1], [0, 0, 1]],   // F
+  (r, c) => [[c - 1, -1, 1 - r], [0, -1, 0]], // D: its top row borders F
+  (r, c) => [[-1, 1 - r, c - 1], [-1, 0, 0]], // L: its right column borders F
+  (r, c) => [[1 - c, 1 - r, -1], [0, 0, -1]], // B: its left column borders R
+];
+const FACELET_GEO = [];
+for (let f = 0; f < 6; f++) for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) FACELET_GEO.push(FACE_FRAMES[f](r, c));
+const GEO_INDEX = new Map(FACELET_GEO.map((g, i) => [g[0].join(',') + '|' + g[1].join(','), i]));
+
+function buildView(rot) {
+  const srcOf = new Array(54);
+  for (let j = 0; j < 54; j++) {
+    const [p, n] = FACELET_GEO[j];
+    srcOf[GEO_INDEX.get(rot(p).join(',') + '|' + rot(n).join(','))] = j;
+  }
+  return (s) => {
+    const t = srcOf.map((j) => s[j]).join('');
+    const relabel = {};
+    const faceBack = new Array(6);
+    for (let X = 0; X < 6; X++) {
+      const centre = t[9 * X + 4];
+      relabel[centre] = FACES[X];
+      faceBack[X] = FACES.indexOf(centre);
+    }
+    return { str: t.split('').map((ch) => relabel[ch]).join(''), faceBack };
+  };
+}
+const ROT_VIEWS = [
+  null, // identity
+  buildView(([x, y, z]) => [-y, x, z]), // about the F axis: the UD slice becomes the RL slice
+  buildView(([x, y, z]) => [x, -z, y]), // about the R axis: the UD slice becomes the FB slice
+];
+
+// ---------------------------------------------------------------------------
 // Coordinates and their move tables. A coordinate's move table is built by taking a representative
 // cubie for every coordinate value, applying each of the 18 moves and reading the coordinate back.
 // ---------------------------------------------------------------------------
@@ -351,26 +395,26 @@ function improveView(cube, sol, budget) {
 }
 
 /**
- * Improves one cube's first solutions within its budget share: the cube's own view gets the first
- * half, its inverse view gets whatever is left (including the first view's unspent share).
+ * Builds the solver lanes for one cube: for each rotation view (identity, about F, about R) the
+ * rotated cube and its inverse — six states whose two-phase decompositions have different length
+ * floors. Each lane knows how to map a solution of its state back to a solution of the cube.
  */
-function improveCube(cube, first, budget) {
-  const inv = inverseCube(cube);
-  let spent = 0;
-  let a = first.a, b = first.b;
-  if (a) {
-    const r = improveView(cube, a, Math.ceil(budget / 2));
-    a = r.sol; spent += r.spent;
+function buildLanes(raw, cube) {
+  const lanes = [];
+  for (const view of ROT_VIEWS) {
+    let state = cube;
+    let faceBack = [0, 1, 2, 3, 4, 5];
+    if (view) {
+      const r = view(raw);
+      state = fromFacelets(r.str);
+      if (!state) continue;
+      faceBack = r.faceBack;
+    }
+    const unrotate = (sol) => sol.map((m) => faceBack[(m / 3) | 0] * 3 + (m % 3));
+    lanes.push({ state, toOriginal: unrotate, sol: null });
+    lanes.push({ state: inverseCube(state), toOriginal: (sol) => unrotate(invertSolution(sol)), sol: null });
   }
-  if (b) {
-    const r = improveView(inv, invertSolution(b), budget - spent);
-    b = invertSolution(r.sol); spent += r.spent;
-  } else if (a) {
-    const r = improveView(cube, a, budget - spent);
-    a = r.sol; spent += r.spent;
-  }
-  const sol = a && b ? (a.length <= b.length ? a : b) : (a ?? b ?? []);
-  return { sol, spent };
+  return lanes;
 }
 
 const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
@@ -379,7 +423,7 @@ const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 // Entry point. Node budgets are split by counts alone: a first pass that answers every instance,
 // then the remaining budget shared out to shorten solutions, cube by cube.
 // ---------------------------------------------------------------------------
-const FIRST_BUDGET = 2_000_000;     // nodes per view to find a first solution
+const FIRST_BUDGET = 2_000_000;     // nodes per lane to find a first solution
 const IMPROVE_BUDGET = 300_000_000; // nodes shared across the whole set for shortening
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -387,25 +431,38 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 initTables();
 const ids = readdirSync(I).sort();
-const cubes = ids.map((id) => fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim()));
-// First pass: a first solution for every cube, in both views.
-const firsts = cubes.map((cube) => {
+const raws = ids.map((id) => readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
+const cubes = raws.map((raw) => fromFacelets(raw));
+// First pass: a first solution in every lane of every cube, so every instance is answered before
+// any budget goes to shortening.
+const laneSets = cubes.map((cube, k) => {
   if (!cube) return null;
-  const inv = inverseCube(cube);
-  const a = firstSolution(cube, FIRST_BUDGET);
-  const b0 = firstSolution(inv, FIRST_BUDGET);
-  return { a, b: b0 ? invertSolution(b0) : null };
+  const lanes = buildLanes(raws[k], cube);
+  for (const lane of lanes) lane.sol = firstSolution(lane.state, FIRST_BUDGET);
+  return lanes;
 });
-// Second pass: share the improvement pool out cube by cube, debiting only the nodes actually
-// spent (counts only, so the run stays deterministic).
+// Second pass: share the improvement pool out cube by cube and lane by lane, debiting only the
+// nodes actually spent (counts only, so the run stays deterministic).
 let improveLeft = IMPROVE_BUDGET;
-const solutions = cubes.map((cube, k) => {
-  const f = firsts[k];
-  if (!cube || !f || (!f.a && !f.b)) return [];
-  const share = Math.floor(improveLeft / (ids.length - k));
-  const { sol, spent } = improveCube(cube, f, share);
-  improveLeft -= spent;
-  return sol;
+const solutions = laneSets.map((lanes, k) => {
+  if (!lanes) return [];
+  let best = null;
+  for (const lane of lanes) {
+    if (lane.sol && (!best || lane.sol.length < best.length)) best = lane.toOriginal(lane.sol);
+  }
+  let share = Math.floor(improveLeft / (ids.length - k));
+  const live = lanes.filter((lane) => lane.sol);
+  live.forEach((lane, i) => {
+    if (share <= 0) return;
+    const offer = Math.ceil(share / (live.length - i));
+    const r = improveView(lane.state, lane.sol, offer);
+    lane.sol = r.sol;
+    share -= r.spent;
+    const mapped = lane.toOriginal(lane.sol);
+    if (!best || mapped.length < best.length) best = mapped;
+  });
+  improveLeft -= Math.floor(improveLeft / (ids.length - k)) - share;
+  return best ?? [];
 });
 for (let k = 0; k < ids.length; k++) {
   mkdirSync(join(O, ids[k]), { recursive: true });
