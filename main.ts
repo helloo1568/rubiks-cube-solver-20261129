@@ -769,6 +769,40 @@ for (const {k} of spareOrder) {
   spare -= initial - left;
 }
 
+const closeIncumbents=solutions.slice();
+// Complementary three-premove witnesses to the same input cube.
+const tripleMoves=[];
+for(const a of moveVariants)for(const b of moveVariants){
+ if(MOVE_FACE[a]%3===MOVE_FACE[b]%3)continue;
+ const pre=multiply(MOVE_CUBES[a],MOVE_CUBES[b]);
+ for(const c of moveVariants){
+  if(MOVE_FACE[b]%3===MOVE_FACE[c]%3)continue;
+  tripleMoves.push({a,b,c,pre:multiply(pre,MOVE_CUBES[c])});
+ }
+}
+let tripleLeft=Math.min(96_000_000,Math.max(0,1_426_000_000-totalNodes));
+const tripleOrder=solutions.map((sol,k)=>({k,len:simplifySolution(sol).length})).filter(x=>x.len>=17&&laneSets[x.k]).sort((a,b)=>b.len-a.len||a.k-b.k);
+for(const {k} of tripleOrder){
+ if(tripleLeft<=0)break;
+ let best=simplifySolution(solutions[k]), left=Math.min(tripleLeft,22_000_000), initial=left, interesting=[];
+ for(const lane of laneSets[k]) for(const {a,b,c,pre} of tripleMoves){
+   const state=multiply(pre,lane.state);
+   const t=twistOf(state.co),f=flipOf(state.eo),s=sliceOf(state.ep);
+   const x=pruneTS[t*N_SLICE+s],y=pruneFS[f*N_SLICE+s],z=pruneTF[t*2048+f];
+   interesting.push({state,a,b,c,lane,rank:32*Math.max(x,y,z)+x+y+z});
+ }
+ interesting.sort((a,b)=>a.rank-b.rank);
+ for(const {state,a,b,c,lane} of interesting){
+  if(left<=0||best.length<=16)break;
+  const trial=solveWithLimit(state,best.length-4,Math.min(220_000,left));
+  left-=nodes;
+  if(trial){
+   const candidate=simplifySolution(lane.toOriginal([...trial,a,b,c]));
+   if(candidate.length<best.length)best=candidate;
+  }
+ }
+ tripleLeft-=initial-left;solutions[k]=best;
+}
 // Bounded exact local rewrite: a sequence window can be replaced only by
 // an equal full cubie transformation with fewer moves.
 // Each character identifies the cubie AND orientation at one position.
@@ -821,5 +855,7 @@ function rewrite(sol) {
 
 for (let k = 0; k < ids.length; k++) {
   mkdirSync(join(O, ids[k]), { recursive: true });
-  writeFileSync(join(O, ids[k], 'solution.txt'), rewrite(solutions[k]).map(moveName).join(' ') + '\n');
+  const old=rewrite(closeIncumbents[k]);
+  const next=solutions[k]===closeIncumbents[k]?old:rewrite(solutions[k]);
+  writeFileSync(join(O, ids[k], 'solution.txt'), (next.length<old.length?next:old).map(moveName).join(' ') + '\n');
 }
