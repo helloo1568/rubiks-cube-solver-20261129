@@ -319,21 +319,58 @@ function solveWithLimit(cube, limit, budget) {
   return null;
 }
 
-/** Solves one cube: a first solution, then shorter and shorter ones while budget remains. */
-function solveCube(cube, firstBudget, improveBudget) {
-  let sol = solveWithLimit(cube, 22, firstBudget);
-  if (!sol) sol = solveWithLimit(cube, 24, firstBudget * 4); // deeper fallback, still budgeted
-  if (!sol) return [];
+/** The inverse cubie cube: solving it and inverting the solution solves the original. */
+function inverseCube(c) {
+  const cp = new Array(8), co = new Array(8), ep = new Array(12), eo = new Array(12);
+  for (let i = 0; i < 8; i++) { cp[c.cp[i]] = i; co[c.cp[i]] = (3 - c.co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { ep[c.ep[i]] = i; eo[c.ep[i]] = c.eo[i]; }
+  return { cp, co, ep, eo };
+}
+const invertMove = (m) => (m - (m % 3)) + [2, 1, 0][m % 3];
+const invertSolution = (sol) => sol.slice().reverse().map(invertMove);
+
+/** First solution for one view of the cube (22 moves, else a deeper fallback). */
+function firstSolution(cube, budget) {
+  let sol = solveWithLimit(cube, 22, budget);
+  if (!sol) sol = solveWithLimit(cube, 24, budget * 4);
+  return sol;
+}
+
+/** Deepening loop on one view: shorter and shorter solutions while budget remains. */
+function improveView(cube, sol, budget) {
   let best = sol.length;
   let spent = 0;
-  while (best > 1 && spent < improveBudget) {
-    const attempt = solveWithLimit(cube, best - 1, improveBudget - spent);
+  while (best > 1 && spent < budget) {
+    const attempt = solveWithLimit(cube, best - 1, budget - spent);
     spent += nodes;
     if (!attempt) break;
     sol = attempt;
     best = attempt.length;
   }
-  return sol;
+  return { sol, spent };
+}
+
+/**
+ * Improves one cube's first solutions within its budget share: the cube's own view gets the first
+ * half, its inverse view gets whatever is left (including the first view's unspent share).
+ */
+function improveCube(cube, first, budget) {
+  const inv = inverseCube(cube);
+  let spent = 0;
+  let a = first.a, b = first.b;
+  if (a) {
+    const r = improveView(cube, a, Math.ceil(budget / 2));
+    a = r.sol; spent += r.spent;
+  }
+  if (b) {
+    const r = improveView(inv, invertSolution(b), budget - spent);
+    b = invertSolution(r.sol); spent += r.spent;
+  } else if (a) {
+    const r = improveView(cube, a, budget - spent);
+    a = r.sol; spent += r.spent;
+  }
+  const sol = a && b ? (a.length <= b.length ? a : b) : (a ?? b ?? []);
+  return { sol, spent };
 }
 
 const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
@@ -342,8 +379,8 @@ const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 // Entry point. Node budgets are split by counts alone: a first pass that answers every instance,
 // then the remaining budget shared out to shorten solutions, cube by cube.
 // ---------------------------------------------------------------------------
-const FIRST_BUDGET = 2_000_000;     // nodes per cube to find a first solution
-const IMPROVE_BUDGET = 40_000_000;  // nodes shared across the whole set for shortening
+const FIRST_BUDGET = 2_000_000;     // nodes per view to find a first solution
+const IMPROVE_BUDGET = 300_000_000; // nodes shared across the whole set for shortening
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -351,25 +388,25 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 initTables();
 const ids = readdirSync(I).sort();
 const cubes = ids.map((id) => fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim()));
-const solutions = cubes.map((cube) => (cube ? solveCube(cube, FIRST_BUDGET, 0) : []));
+// First pass: a first solution for every cube, in both views.
+const firsts = cubes.map((cube) => {
+  if (!cube) return null;
+  const inv = inverseCube(cube);
+  const a = firstSolution(cube, FIRST_BUDGET);
+  const b0 = firstSolution(inv, FIRST_BUDGET);
+  return { a, b: b0 ? invertSolution(b0) : null };
+});
+// Second pass: share the improvement pool out cube by cube, debiting only the nodes actually
+// spent (counts only, so the run stays deterministic).
 let improveLeft = IMPROVE_BUDGET;
-for (let k = 0; k < ids.length; k++) {
-  const cube = cubes[k];
-  if (!cube || solutions[k].length === 0 || improveLeft <= 0) continue;
+const solutions = cubes.map((cube, k) => {
+  const f = firsts[k];
+  if (!cube || !f || (!f.a && !f.b)) return [];
   const share = Math.floor(improveLeft / (ids.length - k));
-  const before = solutions[k].length;
-  // Re-run the shortening loop on this cube alone with its share.
-  let best = before;
-  let spent = 0;
-  while (best > 1 && spent < share) {
-    const attempt = solveWithLimit(cube, best - 1, share - spent);
-    spent += nodes;
-    if (!attempt) break;
-    solutions[k] = attempt;
-    best = attempt.length;
-  }
+  const { sol, spent } = improveCube(cube, f, share);
   improveLeft -= spent;
-}
+  return sol;
+});
 for (let k = 0; k < ids.length; k++) {
   mkdirSync(join(O, ids[k]), { recursive: true });
   writeFileSync(join(O, ids[k], 'solution.txt'), solutions[k].map(moveName).join(' ') + '\n');
