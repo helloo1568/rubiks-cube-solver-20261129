@@ -214,13 +214,14 @@ function sliceRep(idx) {
 }
 
 let twistMove, flipMove, sliceMove, cornerMove, udEdgeMove, slicePermMove;
-let pruneTS, pruneFS, pruneCSP, pruneESP, pruneTF;
+let pruneTS, pruneFS, pruneCSP, pruneESP, pruneTF, pruneCE4, pruneEC4, permMask;
 const N_SLICE = 495, N_SP = 24;
 const P2_MOVES = [0, 1, 2, 9, 10, 11, 4, 7, 13, 16]; // U U2 U' D D2 D' R2 F2 L2 B2
-const P2_SET = new Set(P2_MOVES);
+const P2_SET = Uint8Array.from({ length: 18 }, (_, m) => +P2_MOVES.includes(m));
+const MOVE_FACE = Array.from({ length: 18 }, (_, m) => (m / 3) | 0);
 
 function buildMoveTable(size, rep, extract) {
-  const table = new Int32Array(size * 18);
+  const table = new Uint16Array(size * 18);
   for (let c = 0; c < size; c++) {
     const cube = rep(c);
     for (let m = 0; m < 18; m++) table[c * 18 + m] = extract(multiply(cube, MOVE_CUBES[m]));
@@ -249,6 +250,39 @@ function buildPrune(sizeA, sizeB, tableA, tableB, moves, start) {
   return dist;
 }
 
+
+// Cross-cubie bounds combine one whole permutation with the slots of four cubies
+// from the other permutation. Projection preserves moves, so every distance is a lower bound.
+function buildPhase2CrossBounds() {
+  const masks = [];
+  const id = new Int8Array(256).fill(-1);
+  for (let a = 0; a < 5; a++) for (let b = a + 1; b < 6; b++)
+    for (let c = b + 1; c < 7; c++) for (let d = c + 1; d < 8; d++) {
+      const mask = (1 << a) | (1 << b) | (1 << c) | (1 << d);
+      id[mask] = masks.length;
+      masks.push(mask);
+    }
+  const pattern = (position) => {
+    const moves = new Uint8Array(masks.length * 18);
+    for (let i = 0; i < masks.length; i++) for (const m of P2_MOVES) {
+      const p = MOVE_CUBES[m][position];
+      let newMask = 0;
+      for (let j = 0; j < 8; j++) newMask |= ((masks[i] >> p[j]) & 1) << j;
+      moves[i * 18 + m] = id[newMask];
+    }
+    return moves;
+  };
+  permMask = new Uint8Array(40320);
+  for (let i = 0; i < permMask.length; i++) {
+    const permutation = permDecode(i, 8);
+    let mask = 0;
+    for (let j = 0; j < 8; j++) if (permutation[j] < 4) mask |= 1 << j;
+    permMask[i] = id[mask];
+  }
+  pruneCE4 = buildPrune(40320, 70, cornerMove, pattern('ep'), P2_MOVES, id[15]);
+  pruneEC4 = buildPrune(40320, 70, udEdgeMove, pattern('cp'), P2_MOVES, id[15]);
+}
+
 function initTables() {
   twistMove = buildMoveTable(2187, twistRep, (c) => twistOf(c.co));
   flipMove = buildMoveTable(2048, flipRep, (c) => flipOf(c.eo));
@@ -264,6 +298,7 @@ function initTables() {
   pruneTF = buildPrune(2187, 2048, twistMove, flipMove, ALL, 0);
   pruneCSP = buildPrune(40320, N_SP, cornerMove, slicePermMove, P2_MOVES, 0);
   pruneESP = buildPrune(40320, N_SP, udEdgeMove, slicePermMove, P2_MOVES, 0);
+  buildPhase2CrossBounds();
 }
 
 // ---------------------------------------------------------------------------
@@ -289,41 +324,55 @@ for (let lf = -1; lf < 6; lf++) {
   ALLOWED.push(list);
 }
 
-function phase2Coords(cube) {
-  return [
-    permEncode(cube.cp, 8),
-    permEncode(cube.ep.slice(0, 8), 8),
-    permEncode(cube.ep.slice(8).map((v) => v - 8), 4),
-  ];
+const ALLOWED_PHASE1_LAST = ALLOWED.map((moves) => moves.filter((m) => !P2_SET[m]));
+const ALLOWED2 = Array.from({ length: 7 }, (_, i) => P2_MOVES.filter((m) => ALLOWED[i].includes(m)));
+
+// Only permutations matter after entering phase two. Replay into reusable
+// buffers instead of allocating full cubie objects for every phase-one leaf.
+const replayCorners = [new Uint8Array(8), new Uint8Array(8)];
+const replayEdges = [new Uint8Array(12), new Uint8Array(12)];
+function solvePhase1Leaf(cube, depth, maxDepth) {
+  let c = cube.cp, e = cube.ep;
+  for (let i = 0; i < depth; i++) {
+    const m = MOVE_CUBES[path1Buf[i]], nextC = replayCorners[i & 1], nextE = replayEdges[i & 1];
+    for (let j = 0; j < 8; j++) nextC[j] = c[m.cp[j]];
+    for (let j = 0; j < 12; j++) nextE[j] = e[m.ep[j]];
+    c = nextC; e = nextE;
+  }
+  let sp = 0;
+  for (let i = 8; i < 12; i++) {
+    let before = 0;
+    for (let j = i + 1; j < 12; j++) if (e[j] < e[i]) before++;
+    sp += before * FACT[11 - i];
+  }
+  return solvePhase2(permEncode(c, 8), permEncode(e, 8), sp, maxDepth, depth);
 }
 
 const path2Buf = new Int8Array(32);
 /** IDA* over phase-2 moves: fills path2Buf[0..depth) with a solving sequence, or returns false. */
 function dfsPhase2(cp, ep, sp, depthLeft, depth, lastFace) {
-  if (aborted) return false;
   nodes++;
   if (nodes >= nodeLimit) { aborted = true; return false; }
-  const h = Math.max(pruneCSP[cp * N_SP + sp], pruneESP[ep * N_SP + sp]);
-  if (h > depthLeft) return false;
+  if (pruneCSP[cp * N_SP + sp] > depthLeft || pruneESP[ep * N_SP + sp] > depthLeft ||
+      pruneCE4[cp * 70 + permMask[ep]] > depthLeft || pruneEC4[ep * 70 + permMask[cp]] > depthLeft) return false;
   if (depthLeft === 0) return cp === 0 && ep === 0 && sp === 0;
-  for (let i = 0; i < P2_MOVES.length; i++) {
-    const m = P2_MOVES[i];
-    const face = (m / 3) | 0;
-    if (face === lastFace) continue;
-    if (lastFace >= 0 && face === OPP[lastFace] && face > lastFace) continue;
+  const moves = ALLOWED2[lastFace + 1];
+  const c = cp * 18, e = ep * 18, s = sp * 18;
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[i];
     path2Buf[depth] = m;
-    if (dfsPhase2(cornerMove[cp * 18 + m], udEdgeMove[ep * 18 + m], slicePermMove[sp * 18 + m], depthLeft - 1, depth + 1, face)) return true;
+    if (dfsPhase2(cornerMove[c + m], udEdgeMove[e + m], slicePermMove[s + m], depthLeft - 1, depth + 1, MOVE_FACE[m])) return true;
     if (aborted) return false;
   }
   return false;
 }
 
-function solvePhase2(cube, maxDepth, path1) {
-  const [cp, ep, sp] = phase2Coords(cube);
-  const h = Math.max(pruneCSP[cp * N_SP + sp], pruneESP[ep * N_SP + sp]);
+function solvePhase2(cp, ep, sp, maxDepth, depth) {
+  const h = Math.max(pruneCSP[cp * N_SP + sp], pruneESP[ep * N_SP + sp],
+    pruneCE4[cp * 70 + permMask[ep]], pruneEC4[ep * 70 + permMask[cp]]);
   if (h > maxDepth) return null;
   for (let d = h; d <= maxDepth; d++) {
-    if (dfsPhase2(cp, ep, sp, d, 0, -1)) return [...path1, ...Array.from(path2Buf.slice(0, d))];
+    if (dfsPhase2(cp, ep, sp, d, 0, -1)) return [...path1Buf.subarray(0, depth), ...path2Buf.subarray(0, d)];
     if (aborted) return null;
   }
   return null;
@@ -337,28 +386,24 @@ function solvePhase2(cube, maxDepth, path1) {
 const path1Buf = new Int8Array(24);
 let d1Cap = 12; // phase-1 depth cap of the current search; the deep pass raises it to 13
 function dfsPhase1(cube, twist, flip, slice, depthLeft, totalLimit, depth, lastFace, out) {
-  if (aborted) return false;
-  nodes++;
-  if (nodes >= nodeLimit) { aborted = true; return false; }
-  let h = pruneTS[twist * N_SLICE + slice];
-  if (h <= depthLeft) { const h2 = pruneFS[flip * N_SLICE + slice]; if (h2 > h) h = h2; }
-  if (h <= depthLeft) { const h3 = pruneTF[twist * 2048 + flip]; if (h3 > h) h = h3; }
-  if (h > depthLeft) return false;
+  // The root is counted and checked by its caller; surviving children are
+  // counted and checked below, before a recursive call is incurred.
   if (depthLeft === 0) {
-    if (h !== 0) return false;
-    // Replay the phase-1 path on the cubie cube to get the phase-2 state.
-    let state = cube;
-    for (let i = 0; i < depth; i++) state = multiply(state, MOVE_CUBES[path1Buf[i]]);
-    const sol = solvePhase2(state, totalLimit - depth, Array.from(path1Buf.slice(0, depth)));
+    const sol = solvePhase1Leaf(cube, depth, totalLimit - depth);
     if (sol) { out.moves = sol; return true; }
     return false;
   }
-  const allowed = ALLOWED[lastFace + 1];
+  const allowed = (depthLeft === 1 ? ALLOWED_PHASE1_LAST : ALLOWED)[lastFace + 1];
+  const t = twist * 18, f = flip * 18, s = slice * 18, next = depthLeft - 1;
   for (let i = 0; i < allowed.length; i++) {
     const m = allowed[i];
-    if (depthLeft === 1 && P2_SET.has(m)) continue; // last phase-1 move is not a phase-2 move
+    if (++nodes >= nodeLimit) { aborted = true; return false; }
+    const nt = twistMove[t + m], ns = sliceMove[s + m];
+    if (pruneTS[nt * N_SLICE + ns] > next) continue;
+    const nf = flipMove[f + m];
+    if (pruneFS[nf * N_SLICE + ns] > next || pruneTF[nt * 2048 + nf] > next) continue;
     path1Buf[depth] = m;
-    if (dfsPhase1(cube, twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m], depthLeft - 1, totalLimit, depth + 1, (m / 3) | 0, out)) return true;
+    if (dfsPhase1(cube, nt, nf, ns, next, totalLimit, depth + 1, MOVE_FACE[m], out)) return true;
     if (aborted) return false;
   }
   return false;
@@ -380,6 +425,7 @@ function solveWithLimitInner(cube, limit, budget, d1Min = 0) {
   const p1dist = Math.max(pruneTS[twist * N_SLICE + slice], pruneFS[flip * N_SLICE + slice], pruneTF[twist * 2048 + flip]);
   const out = { moves: null };
   for (let d1 = Math.max(p1dist, d1Min); d1 <= Math.min(limit, d1Cap); d1++) {
+    if (++nodes >= nodeLimit) { aborted = true; return null; }
     if (dfsPhase1(cube, twist, flip, slice, d1, limit, 0, -1, out)) return out.moves;
     if (aborted) return null;
   }
@@ -455,6 +501,7 @@ const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 const FIRST_BUDGET = 2_000_000;     // nodes per lane to find a first solution
 const IMPROVE_BUDGET = 1_000_000_000; // nodes shared across the whole set for shortening
 const DEEP_BUDGET = 100_000_000;    // nodes for the deep phase-1 pass (phase-1 depth cap 13)
+const GLOBAL_NODE_CEILING = 1_330_000_000; // across every pass after finding initial solutions
 const TOTAL_NODE_CEILING = 900_000_000; // the deep pass only spends nodes the earlier passes left unused
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -474,7 +521,10 @@ const laneSets = cubes.map((cube, k) => {
 });
 // Second pass: share the improvement pool out cube by cube and lane by lane, debiting only the
 // nodes actually spent (counts only, so the run stays deterministic).
-let improveLeft = IMPROVE_BUDGET;
+// Find initial solutions first. Only the optional improvement pool is shortened
+// when a pathological first pass already consumed the spare search budget.
+const POST_BUDGET = 85_000_000 + 72_000_000 + 95_000_000;
+let improveLeft = Math.min(IMPROVE_BUDGET, Math.max(0, GLOBAL_NODE_CEILING - totalNodes - POST_BUDGET));
 const solutions = laneSets.map((lanes, k) => {
   if (!lanes) return [];
   let best = null;
@@ -550,7 +600,167 @@ for (const { lanes, k } of deepOrder) {
   d1Cap = 12;
   deepLeft -= startShare - share;
 }
+
+// Coalesce adjacent moves on each axis, including the phase boundary. Opposite
+// faces commute; removing an empty axis block can expose another merge.
+function simplifySolution(sol) {
+  const blocks = [];
+  for (const m of sol) {
+    const face = MOVE_FACE[m], axis = face % 3, side = +(face >= 3);
+    let block = blocks[blocks.length - 1];
+    if (block?.axis !== axis) {
+      block = { axis, powers: [0, 0] };
+      blocks.push(block);
+    }
+    block.powers[side] = (block.powers[side] + m % 3 + 1) % 4;
+    if (block.powers[0] === 0 && block.powers[1] === 0) blocks.pop();
+  }
+  const out = [];
+  for (const { axis, powers } of blocks) {
+    if (powers[0]) out.push(3 * axis + powers[0] - 1);
+    if (powers[1]) out.push(3 * (axis + 3) + powers[1] - 1);
+  }
+  return out;
+}
+
+
+// A left premove changes the subgroup path without changing the task:
+// if (M * C) * S is solved, C * S * M is also solved. Always retain the incumbent.
+const premoves = [3, 6, 12, 15, 5, 8, 14, 17];
+const order = solutions.map((sol, k) => ({k, len: sol.length}))
+  .filter(({ k, len }) => len >= 16 && laneSets[k])
+  .sort((a, b) => b.len - a.len || a.k - b.k);
+let premoveLeft = 85_000_000;
+for (const { k } of order) {
+  let best = simplifySolution(solutions[k]);
+  let cubeLeft = Math.min(premoveLeft, 11_000_000);
+  const start = cubeLeft;
+  for (const m of premoves) {
+    if (cubeLeft <= 0 || best.length <= 14) break;
+    for (const lane of laneSets[k]) {
+      if (cubeLeft <= 0 || best.length <= 14) break;
+      const transformed = multiply(MOVE_CUBES[m], lane.state);
+      const newView = solveWithLimit(transformed, best.length - 2, Math.min(440_000, cubeLeft));
+      cubeLeft -= nodes;
+      if (!newView) continue;
+      const mapped = simplifySolution(lane.toOriginal([...newView, m]));
+      if (mapped.length < best.length) best = mapped;
+    }
+  }
+  solutions[k] = best;
+  premoveLeft -= start - cubeLeft;
+}
+
+const originalBest = solutions.slice();
+// Search a small portfolio of two-ended decompositions for only the hardest
+// remaining cubes. For (A*C*B)*S = I, B then S then A solves C.
+const moveVariants = [3, 5, 6, 8, 12, 14, 15, 17];
+const hard = solutions.map((sol, k) => ({k, len: sol.length}))
+  .filter(({k, len}) => len >= 19 && laneSets[k])
+  .sort((a, b) => b.len - a.len || a.k - b.k);
+let extraWork = 72_000_000;
+for (const {k} of hard) {
+  if (extraWork <= 0) break;
+  let best = solutions[k];
+  let budget = Math.min(18_000_000, extraWork);
+  const start = budget;
+  const candidates = [];
+  for (const lane of laneSets[k]) {
+    for (const a of moveVariants) {
+      const left = multiply(MOVE_CUBES[a], lane.state);
+      for (const b of moveVariants) {
+        const state = multiply(left, MOVE_CUBES[b]);
+        const t = twistOf(state.co), f = flipOf(state.eo), s = sliceOf(state.ep);
+        const phaseOne = Math.max(pruneTS[t * N_SLICE + s], pruneFS[f * N_SLICE + s], pruneTF[t * 2048 + f]);
+        candidates.push({state, a, b, lane, phaseOne});
+      }
+    }
+  }
+  candidates.sort((a, b) => a.phaseOne - b.phaseOne);
+  for (const {state, a, b, lane} of candidates) {
+    if (budget <= 0 || best.length <= 16) break;
+    const trial = solveWithLimit(state, best.length - 3, Math.min(145_000, budget));
+    budget -= nodes;
+    if (!trial) continue;
+    const mapped = simplifySolution(lane.toOriginal([b, ...trial, a]));
+    if (mapped.length < best.length) best = mapped;
+  }
+  solutions[k] = best;
+  extraWork -= start - budget;
+}
+
+// Evaluate complementary extensions from the same incumbents, then take
+// the shortest result. Neither extension can take a solution away.
+const twoEndedBest = solutions.slice();
+for (let k = 0; k < solutions.length; k++) solutions[k] = originalBest[k];
+
+// A final bounded pass focuses spare work on longer incumbents and allows a
+// deeper phase-one ending after a premove. The earlier solutions are retained.
+let reserve = 95_000_000;
+for (const {k} of order) {
+  let best = solutions[k];
+  if (best.length < 18 || reserve <= 0) continue;
+  let left = Math.min(16_000_000, reserve), start = left;
+  for (const m of premoves) {
+    for (const lane of laneSets[k]) {
+      if (left <= 0 || best.length < 18) break;
+      const state = multiply(MOVE_CUBES[m], lane.state);
+      const limit = best.length - 2;
+      d1Cap = 13;
+      const path = solveWithLimit(state, limit, Math.min(800_000, left));
+      d1Cap = 12;
+      left -= nodes;
+      if (!path) continue;
+      const candidate = simplifySolution(lane.toOriginal([...path, m]));
+      if (candidate.length < best.length) best = candidate;
+    }
+    if (left <= 0 || best.length < 18) break;
+  }
+  solutions[k] = best;
+  reserve -= start - left;
+}
+for (let k = 0; k < solutions.length; k++) {
+  if (twoEndedBest[k].length < solutions[k].length) solutions[k] = twoEndedBest[k];
+}
+
+// Use only genuine spare nodes from earlier passes. Extra decompositions
+// do not alter any prior candidate or raise the whole-batch ceiling.
+let spare = Math.min(72_000_000, Math.max(0, GLOBAL_NODE_CEILING - totalNodes));
+const spareIncumbents = solutions.map(simplifySolution);
+const spareOrder = spareIncumbents.map((sol, k) => ({k, len: sol.length}))
+  .filter(({k, len}) => len >= 18 && laneSets[k])
+  .sort((a, b) => b.len - a.len || a.k - b.k);
+const doubleMoves = [];
+for (const a of moveVariants) for (const b of moveVariants) {
+  if (MOVE_FACE[a] % 3 === MOVE_FACE[b] % 3) continue;
+  doubleMoves.push({a, b, prefix: multiply(MOVE_CUBES[a], MOVE_CUBES[b])});
+}
+for (const {k} of spareOrder) {
+  if (spare <= 0) break;
+  let best = spareIncumbents[k], left = Math.min(16_000_000, spare);
+  const initial = left, candidates = [];
+  for (const lane of laneSets[k]) for (const {a,b,prefix} of doubleMoves) {
+    const state = multiply(prefix, lane.state);
+    const t = twistOf(state.co), f = flipOf(state.eo), s = sliceOf(state.ep);
+    const h = Math.max(pruneTS[t * N_SLICE + s], pruneFS[f * N_SLICE + s], pruneTF[t * 2048 + f]);
+    candidates.push({lane, a, b, state, h});
+  }
+  candidates.sort((a,b) => a.h - b.h);
+  for (const {lane, a, b, state, h} of candidates) {
+    if (left <= 0 || best.length <= 16) break;
+    const limit = best.length - 3;
+    if (h > limit) break;
+    const path = solveWithLimit(state, limit, Math.min(175_000, left));
+    left -= nodes;
+    if (!path) continue;
+    const mapped = simplifySolution(lane.toOriginal([...path, a, b]));
+    if (mapped.length < best.length) best = mapped;
+  }
+  solutions[k] = best;
+  spare -= initial - left;
+}
+
 for (let k = 0; k < ids.length; k++) {
   mkdirSync(join(O, ids[k]), { recursive: true });
-  writeFileSync(join(O, ids[k], 'solution.txt'), solutions[k].map(moveName).join(' ') + '\n');
+  writeFileSync(join(O, ids[k], 'solution.txt'), simplifySolution(solutions[k]).map(moveName).join(' ') + '\n');
 }
