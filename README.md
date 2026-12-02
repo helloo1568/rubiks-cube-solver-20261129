@@ -8,8 +8,10 @@ half-turn metric that solves the cube.
 
 Method: Kociemba's two-phase algorithm over cubie coordinates (twist / flip / slice position in
 phase 1; corner permutation / UD-edge permutation / slice permutation in phase 2) with BFS pruning
-tables for both phases, plus an iterative-deepening outer loop that re-searches with a length limit
-one below the best solution so far (the min2phase idea) until a deterministic node budget is spent.
+tables for both phases — phase 1 takes the max of all three pairwise tables (twist x slice,
+flip x slice, twist x flip) — plus an iterative-deepening outer loop that re-searches with a length
+limit one below the best solution so far (the min2phase idea). Improvement budget flows in rounds:
+lanes that run out of budget retry with whatever the lanes that proved their floor released.
 All budgets are node counts, never the clock, so two runs on the same input are byte-identical.
 
 Run locally on the kit's practice set:

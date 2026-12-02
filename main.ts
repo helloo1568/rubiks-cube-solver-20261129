@@ -6,10 +6,12 @@
 //
 // Method: Kociemba's two-phase algorithm over cubie coordinates (twist, flip, slice position for
 // phase 1; corner permutation, UD-edge permutation and slice permutation for phase 2), with
-// BFS pruning tables for both phases, and an outer loop that re-searches with a length limit one
-// below the best solution so far (the min2phase idea) until the node budget is spent or no shorter
-// two-phase solution exists. All budgets are node counts, never the clock, so two runs of the same
-// input write byte-identical outputs.
+// BFS pruning tables for both phases — phase 1 takes the max of all three pairwise tables
+// (twist x slice, flip x slice, twist x flip) — and an outer loop that re-searches with a length
+// limit one below the best solution so far (the min2phase idea). Improvement budget flows in
+// rounds: a lane whose search runs out of budget retries with whatever the lanes that proved
+// their floor released, so the nodes concentrate on the decompositions still in play. All budgets
+// are node counts, never the clock, so two runs of the same input write byte-identical outputs.
 //
 // Local run on the practice set:
 //   mkdir -p out && MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
@@ -212,7 +214,7 @@ function sliceRep(idx) {
 }
 
 let twistMove, flipMove, sliceMove, cornerMove, udEdgeMove, slicePermMove;
-let pruneTS, pruneFS, pruneCSP, pruneESP;
+let pruneTS, pruneFS, pruneCSP, pruneESP, pruneTF;
 const N_SLICE = 495, N_SP = 24;
 const P2_MOVES = [0, 1, 2, 9, 10, 11, 4, 7, 13, 16]; // U U2 U' D D2 D' R2 F2 L2 B2
 const P2_SET = new Set(P2_MOVES);
@@ -259,6 +261,7 @@ function initTables() {
   const ALL = Array.from({ length: 18 }, (_, i) => i);
   pruneTS = buildPrune(2187, N_SLICE, twistMove, sliceMove, ALL, SLICE_HOME);
   pruneFS = buildPrune(2048, N_SLICE, flipMove, sliceMove, ALL, SLICE_HOME);
+  pruneTF = buildPrune(2187, 2048, twistMove, flipMove, ALL, 0);
   pruneCSP = buildPrune(40320, N_SP, cornerMove, slicePermMove, P2_MOVES, 0);
   pruneESP = buildPrune(40320, N_SP, udEdgeMove, slicePermMove, P2_MOVES, 0);
 }
@@ -272,6 +275,19 @@ let nodeLimit = 0;
 let aborted = false;
 
 const OPP = [3, 4, 5, 0, 1, 2]; // opposite face of U, R, F, D, L, B
+// Moves worth trying after a move of each face (index lastFace + 1; 0 = no previous move):
+// never the same face again, and an opposite-face move only in the canonical axis order.
+const ALLOWED = [];
+for (let lf = -1; lf < 6; lf++) {
+  const list = [];
+  for (let m = 0; m < 18; m++) {
+    const face = (m / 3) | 0;
+    if (face === lf) continue;
+    if (lf >= 0 && face === OPP[lf] && face > lf) continue;
+    list.push(m);
+  }
+  ALLOWED.push(list);
+}
 
 function phase2Coords(cube) {
   return [
@@ -323,7 +339,9 @@ function dfsPhase1(cube, twist, flip, slice, depthLeft, totalLimit, depth, lastF
   if (aborted) return false;
   nodes++;
   if (nodes >= nodeLimit) { aborted = true; return false; }
-  const h = Math.max(pruneTS[twist * N_SLICE + slice], pruneFS[flip * N_SLICE + slice]);
+  let h = pruneTS[twist * N_SLICE + slice];
+  if (h <= depthLeft) { const h2 = pruneFS[flip * N_SLICE + slice]; if (h2 > h) h = h2; }
+  if (h <= depthLeft) { const h3 = pruneTF[twist * 2048 + flip]; if (h3 > h) h = h3; }
   if (h > depthLeft) return false;
   if (depthLeft === 0) {
     if (h !== 0) return false;
@@ -334,13 +352,12 @@ function dfsPhase1(cube, twist, flip, slice, depthLeft, totalLimit, depth, lastF
     if (sol) { out.moves = sol; return true; }
     return false;
   }
-  for (let m = 0; m < 18; m++) {
-    const face = (m / 3) | 0;
-    if (face === lastFace) continue;
-    if (lastFace >= 0 && face === OPP[lastFace] && face > lastFace) continue;
+  const allowed = ALLOWED[lastFace + 1];
+  for (let i = 0; i < allowed.length; i++) {
+    const m = allowed[i];
     if (depthLeft === 1 && P2_SET.has(m)) continue; // last phase-1 move is not a phase-2 move
     path1Buf[depth] = m;
-    if (dfsPhase1(cube, twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m], depthLeft - 1, totalLimit, depth + 1, face, out)) return true;
+    if (dfsPhase1(cube, twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m], depthLeft - 1, totalLimit, depth + 1, (m / 3) | 0, out)) return true;
     if (aborted) return false;
   }
   return false;
@@ -352,7 +369,7 @@ function solveWithLimit(cube, limit, budget) {
   nodeLimit = budget;
   aborted = false;
   const twist = twistOf(cube.co), flip = flipOf(cube.eo), slice = sliceOf(cube.ep);
-  const p1dist = Math.max(pruneTS[twist * N_SLICE + slice], pruneFS[flip * N_SLICE + slice]);
+  const p1dist = Math.max(pruneTS[twist * N_SLICE + slice], pruneFS[flip * N_SLICE + slice], pruneTF[twist * 2048 + flip]);
   const out = { moves: null };
   for (let d1 = p1dist; d1 <= Math.min(limit, 12); d1++) {
     if (dfsPhase1(cube, twist, flip, slice, d1, limit, 0, -1, out)) return out.moves;
@@ -382,14 +399,15 @@ function firstSolution(cube, budget) {
 function improveView(cube, sol, budget) {
   let best = sol.length;
   let spent = 0;
+  let abortedEnd = false;
   while (best > 1 && spent < budget) {
     const attempt = solveWithLimit(cube, best - 1, budget - spent);
     spent += nodes;
-    if (!attempt) break;
+    if (!attempt) { abortedEnd = aborted; break; }
     sol = attempt;
     best = attempt.length;
   }
-  return { sol, spent };
+  return { sol, spent, abortedEnd };
 }
 
 /**
@@ -422,7 +440,7 @@ const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 // then the remaining budget shared out to shorten solutions, cube by cube.
 // ---------------------------------------------------------------------------
 const FIRST_BUDGET = 2_000_000;     // nodes per lane to find a first solution
-const IMPROVE_BUDGET = 400_000_000; // nodes shared across the whole set for shortening
+const IMPROVE_BUDGET = 1_000_000_000; // nodes shared across the whole set for shortening
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -449,17 +467,27 @@ const solutions = laneSets.map((lanes, k) => {
     if (lane.sol && (!best || lane.sol.length < best.length)) best = lane.toOriginal(lane.sol);
   }
   let share = Math.floor(improveLeft / (ids.length - k));
-  const live = lanes.filter((lane) => lane.sol);
-  live.forEach((lane, i) => {
-    if (share <= 0) return;
-    const offer = Math.ceil(share / (live.length - i));
-    const r = improveView(lane.state, lane.sol, offer);
-    lane.sol = r.sol;
-    share -= r.spent;
-    const mapped = lane.toOriginal(lane.sol);
-    if (!best || mapped.length < best.length) best = mapped;
-  });
-  improveLeft -= Math.floor(improveLeft / (ids.length - k)) - share;
+  const startShare = share;
+  const live = lanes.filter((lane) => lane.sol).sort((a, b) => a.sol.length - b.sol.length);
+  // Rounds: a lane whose last attempt exhausted has proved its floor and drops out; a lane
+  // that aborted gets another round with whatever share the finished lanes released, so the
+  // cube's whole allotment can concentrate on the decompositions still in play.
+  let active = live;
+  while (share > 0 && active.length > 0) {
+    const next = [];
+    active.forEach((lane, i) => {
+      if (share <= 0) return;
+      const offer = Math.ceil(share / (active.length - i));
+      const r = improveView(lane.state, lane.sol, offer);
+      lane.sol = r.sol;
+      share -= r.spent;
+      const mapped = lane.toOriginal(lane.sol);
+      if (!best || mapped.length < best.length) best = mapped;
+      if (r.abortedEnd && r.spent > 0) next.push(lane);
+    });
+    active = next; // every round spends nodes or drops a lane, so this terminates
+  }
+  improveLeft -= startShare - share;
   return best ?? [];
 });
 for (let k = 0; k < ids.length; k++) {
