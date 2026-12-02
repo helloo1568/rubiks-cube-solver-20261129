@@ -283,6 +283,22 @@ function buildPhase2CrossBounds() {
   pruneEC4 = buildPrune(40320, 70, udEdgeMove, pattern('cp'), P2_MOVES, id[15]);
 }
 
+// Keep the largest phase-one table in cache without losing a bound.
+let tfPacked=false;
+function compactTF(src){
+  for(let i=0;i<src.length;i++)if(src[i]>14&&src[i]!==255)return src;
+  const packed=new Uint8Array((src.length+1)>>1);
+  for(let i=0;i<src.length;i++){
+    const distance=src[i]===255?15:src[i];
+    packed[i>>1] |= distance<<((i&1)*4);
+  }
+  tfPacked=true;return packed;
+}
+function tf(index){
+  if(!tfPacked)return pruneTF[index];
+  const d=(pruneTF[index>>1]>>((index&1)*4))&15;
+  return d===15?255:d;
+}
 function initTables() {
   twistMove = buildMoveTable(2187, twistRep, (c) => twistOf(c.co));
   flipMove = buildMoveTable(2048, flipRep, (c) => flipOf(c.eo));
@@ -295,7 +311,7 @@ function initTables() {
   const ALL = Array.from({ length: 18 }, (_, i) => i);
   pruneTS = buildPrune(2187, N_SLICE, twistMove, sliceMove, ALL, SLICE_HOME);
   pruneFS = buildPrune(2048, N_SLICE, flipMove, sliceMove, ALL, SLICE_HOME);
-  pruneTF = buildPrune(2187, 2048, twistMove, flipMove, ALL, 0);
+  pruneTF = compactTF(buildPrune(2187, 2048, twistMove, flipMove, ALL, 0));
   pruneCSP = buildPrune(40320, N_SP, cornerMove, slicePermMove, P2_MOVES, 0);
   pruneESP = buildPrune(40320, N_SP, udEdgeMove, slicePermMove, P2_MOVES, 0);
   buildPhase2CrossBounds();
@@ -410,7 +426,7 @@ function dfsPhase1(cube, twist, flip, slice, depthLeft, totalLimit, depth, lastF
     const nt = twistMove[t + m], ns = sliceMove[s + m];
     if (pruneTS[nt * N_SLICE + ns] > next) continue;
     const nf = flipMove[f + m];
-    if (pruneFS[nf * N_SLICE + ns] > next || pruneTF[nt * 2048 + nf] > next) continue;
+    if (pruneFS[nf * N_SLICE + ns] > next || tf(nt * 2048 + nf) > next) continue;
     path1Buf[depth] = m;
     if (dfsPhase1(cube, nt, nf, ns, next, totalLimit, depth + 1, MOVE_FACE[m], out)) return true;
     if (aborted) return false;
@@ -431,7 +447,7 @@ function solveWithLimitInner(cube, limit, budget, d1Min = 0) {
   nodeLimit = budget;
   aborted = false;
   const twist = twistOf(cube.co), flip = flipOf(cube.eo), slice = sliceOf(cube.ep);
-  const p1dist = Math.max(pruneTS[twist * N_SLICE + slice], pruneFS[flip * N_SLICE + slice], pruneTF[twist * 2048 + flip]);
+  const p1dist = Math.max(pruneTS[twist * N_SLICE + slice], pruneFS[flip * N_SLICE + slice], tf(twist * 2048 + flip));
   const out = { moves: null };
   for (let d1 = Math.max(p1dist, d1Min); d1 <= Math.min(limit, d1Cap); d1++) {
     if (++nodes >= nodeLimit) { aborted = true; return null; }
@@ -680,7 +696,7 @@ for (const {k} of hard) {
       for (const b of moveVariants) {
         const state = multiply(left, MOVE_CUBES[b]);
         const t = twistOf(state.co), f = flipOf(state.eo), s = sliceOf(state.ep);
-        const phaseOne = Math.max(pruneTS[t * N_SLICE + s], pruneFS[f * N_SLICE + s], pruneTF[t * 2048 + f]);
+        const phaseOne = Math.max(pruneTS[t * N_SLICE + s], pruneFS[f * N_SLICE + s], tf(t * 2048 + f));
         candidates.push({state, a, b, lane, phaseOne});
       }
     }
@@ -751,7 +767,7 @@ for (const {k} of spareOrder) {
   for (const lane of laneSets[k]) for (const {a,b,prefix} of doubleMoves) {
     const state = multiply(prefix, lane.state);
     const t = twistOf(state.co), f = flipOf(state.eo), s = sliceOf(state.ep);
-    const h = Math.max(pruneTS[t * N_SLICE + s], pruneFS[f * N_SLICE + s], pruneTF[t * 2048 + f]);
+    const h = Math.max(pruneTS[t * N_SLICE + s], pruneFS[f * N_SLICE + s], tf(t * 2048 + f));
     candidates.push({lane, a, b, state, h});
   }
   candidates.sort((a,b) => a.h - b.h);
@@ -788,7 +804,7 @@ for(const {k} of tripleOrder){
  for(const lane of laneSets[k]) for(const {a,b,c,pre} of tripleMoves){
    const state=multiply(pre,lane.state);
    const t=twistOf(state.co),f=flipOf(state.eo),s=sliceOf(state.ep);
-   const x=pruneTS[t*N_SLICE+s],y=pruneFS[f*N_SLICE+s],z=pruneTF[t*2048+f];
+   const x=pruneTS[t*N_SLICE+s],y=pruneFS[f*N_SLICE+s],z=tf(t*2048+f);
    interesting.push({state,a,b,c,lane,rank:32*Math.max(x,y,z)+x+y+z});
  }
  interesting.sort((a,b)=>a.rank-b.rank);
@@ -802,6 +818,41 @@ for(const {k} of tripleOrder){
   }
  }
  tripleLeft-=initial-left;solutions[k]=best;
+}
+// Cover a separate premove family: at least one half-turn, which
+// was absent from the original three-quarter-turn exploration.
+const halfIncumbents=solutions.slice(), halfVariants=[1,3,4,5,6,7,8,10,12,13,14,15,16,17], halfWords=[];
+for(const a of halfVariants)for(const b of halfVariants){
+ if(MOVE_FACE[a]%3===MOVE_FACE[b]%3)continue;
+ const pair=multiply(MOVE_CUBES[a],MOVE_CUBES[b]);
+ for(const c of halfVariants){
+  if(MOVE_FACE[b]%3===MOVE_FACE[c]%3||(a%3!==1&&b%3!==1&&c%3!==1))continue;
+  halfWords.push({a,b,c,pre:multiply(pair,MOVE_CUBES[c])});
+ }
+}
+let halfLeft=Math.min(88_000_000,Math.max(0,1_514_000_000-totalNodes));
+for(const {k} of tripleOrder){
+ if(halfLeft<=0)break;
+ let best=simplifySolution(solutions[k]);if(best.length<17)continue;
+ let left=Math.min(halfLeft,22_000_000),initial=left;
+ const shortlist=[];
+ for(const lane of laneSets[k])for(const {a,b,c,pre} of halfWords){
+  const state=multiply(pre,lane.state);
+  const t=twistOf(state.co),f=flipOf(state.eo),q=sliceOf(state.ep);
+  const x=pruneTS[t*N_SLICE+q],y=pruneFS[f*N_SLICE+q],z=tf(t*2048+f),h=Math.max(x,y,z);
+  if(h<=8)shortlist.push({state,lane,a,b,c,rank:32*h+x+y+z});
+ }
+ shortlist.sort((a,b)=>a.rank-b.rank);
+ for(const {state,lane,a,b,c} of shortlist){
+  if(left<=0||best.length<=16)break;
+  const trial=solveWithLimit(state,best.length-4,Math.min(170_000,left));
+  left-=nodes;
+  if(trial){
+   const candidate=simplifySolution(lane.toOriginal([...trial,a,b,c]));
+   if(candidate.length<best.length)best=candidate;
+  }
+ }
+ halfLeft-=initial-left;solutions[k]=best;
 }
 // Bounded exact local rewrite: a sequence window can be replaced only by
 // an equal full cubie transformation with fewer moves.
@@ -856,6 +907,8 @@ function rewrite(sol) {
 for (let k = 0; k < ids.length; k++) {
   mkdirSync(join(O, ids[k]), { recursive: true });
   const old=rewrite(closeIncumbents[k]);
-  const next=solutions[k]===closeIncumbents[k]?old:rewrite(solutions[k]);
-  writeFileSync(join(O, ids[k], 'solution.txt'), (next.length<old.length?next:old).map(moveName).join(' ') + '\n');
+  const third=halfIncumbents[k]===closeIncumbents[k]?old:rewrite(halfIncumbents[k]);
+  const kept=third.length<old.length?third:old;
+  const next=solutions[k]===halfIncumbents[k]?kept:rewrite(solutions[k]);
+  writeFileSync(join(O, ids[k], 'solution.txt'), (next.length<kept.length?next:kept).map(moveName).join(' ') + '\n');
 }
