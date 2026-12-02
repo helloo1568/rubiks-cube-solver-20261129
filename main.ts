@@ -334,7 +334,8 @@ function solvePhase2(cube, maxDepth, path1) {
  * tries to finish within totalLimit. The last phase-1 move is never a phase-2 move (a solution whose
  * phase 1 ended with one is the same solution found with that move counted in phase 2).
  */
-const path1Buf = new Int8Array(16);
+const path1Buf = new Int8Array(24);
+let d1Cap = 12; // phase-1 depth cap of the current search; the deep pass raises it to 13
 function dfsPhase1(cube, twist, flip, slice, depthLeft, totalLimit, depth, lastFace, out) {
   if (aborted) return false;
   nodes++;
@@ -363,15 +364,22 @@ function dfsPhase1(cube, twist, flip, slice, depthLeft, totalLimit, depth, lastF
   return false;
 }
 
-/** A solution of at most `limit` moves, or null when none exists in the two-phase decomposition or the budget ran out. */
-function solveWithLimit(cube, limit, budget) {
+/** A solution of at most `limit` moves, or null when none exists in the two-phase decomposition or the budget ran out.
+ * d1Min skips phase-1 depths a previous capped search already proved empty at this limit. */
+let totalNodes = 0; // every node searched by any pass, for the global ceiling below
+function solveWithLimit(cube, limit, budget, d1Min = 0) {
+  const r = solveWithLimitInner(cube, limit, budget, d1Min);
+  totalNodes += nodes;
+  return r;
+}
+function solveWithLimitInner(cube, limit, budget, d1Min = 0) {
   nodes = 0;
   nodeLimit = budget;
   aborted = false;
   const twist = twistOf(cube.co), flip = flipOf(cube.eo), slice = sliceOf(cube.ep);
   const p1dist = Math.max(pruneTS[twist * N_SLICE + slice], pruneFS[flip * N_SLICE + slice], pruneTF[twist * 2048 + flip]);
   const out = { moves: null };
-  for (let d1 = p1dist; d1 <= Math.min(limit, 12); d1++) {
+  for (let d1 = Math.max(p1dist, d1Min); d1 <= Math.min(limit, d1Cap); d1++) {
     if (dfsPhase1(cube, twist, flip, slice, d1, limit, 0, -1, out)) return out.moves;
     if (aborted) return null;
   }
@@ -400,14 +408,19 @@ function improveView(cube, sol, budget) {
   let best = sol.length;
   let spent = 0;
   let abortedEnd = false;
+  let provenAt = -1; // a limit this view provably has no solution at (cap-12 search exhausted)
   while (best > 1 && spent < budget) {
     const attempt = solveWithLimit(cube, best - 1, budget - spent);
     spent += nodes;
-    if (!attempt) { abortedEnd = aborted; break; }
+    if (!attempt) {
+      abortedEnd = aborted;
+      if (!aborted) provenAt = best - 1;
+      break;
+    }
     sol = attempt;
     best = attempt.length;
   }
-  return { sol, spent, abortedEnd };
+  return { sol, spent, abortedEnd, provenAt };
 }
 
 /**
@@ -427,8 +440,8 @@ function buildLanes(raw, cube) {
       faceBack = r.faceBack;
     }
     const unrotate = (sol) => sol.map((m) => faceBack[(m / 3) | 0] * 3 + (m % 3));
-    lanes.push({ state, toOriginal: unrotate, sol: null });
-    lanes.push({ state: inverseCube(state), toOriginal: (sol) => unrotate(invertSolution(sol)), sol: null });
+    lanes.push({ state, toOriginal: unrotate, sol: null, provenAt: -1, deepDoneAt: -1 });
+    lanes.push({ state: inverseCube(state), toOriginal: (sol) => unrotate(invertSolution(sol)), sol: null, provenAt: -1, deepDoneAt: -1 });
   }
   return lanes;
 }
@@ -441,6 +454,8 @@ const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 // ---------------------------------------------------------------------------
 const FIRST_BUDGET = 2_000_000;     // nodes per lane to find a first solution
 const IMPROVE_BUDGET = 1_000_000_000; // nodes shared across the whole set for shortening
+const DEEP_BUDGET = 100_000_000;    // nodes for the deep phase-1 pass (phase-1 depth cap 13)
+const TOTAL_NODE_CEILING = 900_000_000; // the deep pass only spends nodes the earlier passes left unused
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -480,6 +495,7 @@ const solutions = laneSets.map((lanes, k) => {
       const offer = Math.ceil(share / (active.length - i));
       const r = improveView(lane.state, lane.sol, offer);
       lane.sol = r.sol;
+      if (r.provenAt > lane.provenAt) lane.provenAt = r.provenAt;
       share -= r.spent;
       const mapped = lane.toOriginal(lane.sol);
       if (!best || mapped.length < best.length) best = mapped;
@@ -490,6 +506,50 @@ const solutions = laneSets.map((lanes, k) => {
   improveLeft -= startShare - share;
   return best ?? [];
 });
+// Third pass: deep phase-1. The capped search provably misses solutions whose phase 1 runs
+// 13 deep — a longer phase 1 can land within a couple of phase-2 moves of solved (one 20-move
+// cube fell to 15 this way, several 19s to 17). Worst cubes first; per cube, scout rounds with
+// a small node cap, then a committed round, lanes in build order. Lanes already proven empty
+// at this limit under the cap-12 search skip straight to depth 13, and a lane that exhausts
+// under cap 13 is done at that limit. A find restarts the cube's rounds at the new limit.
+let deepLeft = DEEP_BUDGET;
+const deepOrder = laneSets
+  .map((lanes, k) => ({ lanes, k }))
+  .filter((e) => e.lanes && solutions[e.k].length >= 19)
+  .sort((a, b) => solutions[b.k].length - solutions[a.k].length || a.k - b.k);
+for (const { lanes, k } of deepOrder) {
+  if (deepLeft <= 0) break;
+  let cubeBest = solutions[k].length;
+  let share = Math.min(deepLeft, TOTAL_NODE_CEILING - totalNodes); // sequential, ceiling-bounded
+  const startShare = share;
+  d1Cap = 13;
+  const sweep = (capPerLane) => {
+    for (const lane of lanes) {
+      if (share <= 0 || !lane.sol) continue;
+      const limit = cubeBest - 1;
+      if (lane.deepDoneAt >= limit) continue;
+      const attempt = solveWithLimit(lane.state, limit, Math.min(capPerLane, share), lane.provenAt >= limit ? 13 : 0);
+      share -= nodes;
+      if (attempt) {
+        lane.sol = attempt;
+        const mapped = lane.toOriginal(attempt);
+        if (mapped.length < cubeBest) {
+          cubeBest = mapped.length;
+          solutions[k] = mapped;
+          return true; // restart at the new limit
+        }
+      } else if (!aborted) {
+        lane.deepDoneAt = limit;
+      }
+    }
+    return false;
+  };
+  if (sweep(18_000_000) || sweep(110_000_000)) {
+    if (share > 0) sweep(12_000_000); // one cheaper round at the new limit, then done
+  }
+  d1Cap = 12;
+  deepLeft -= startShare - share;
+}
 for (let k = 0; k < ids.length; k++) {
   mkdirSync(join(O, ids[k]), { recursive: true });
   writeFileSync(join(O, ids[k], 'solution.txt'), solutions[k].map(moveName).join(' ') + '\n');
