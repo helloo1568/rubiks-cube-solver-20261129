@@ -281,22 +281,22 @@ function phase2Coords(cube) {
   ];
 }
 
-/** IDA* over phase-2 moves: fills path2 with a solving sequence of at most maxDepth, or returns false. */
-function dfsPhase2(cp, ep, sp, depthLeft, path2) {
+const path2Buf = new Int8Array(32);
+/** IDA* over phase-2 moves: fills path2Buf[0..depth) with a solving sequence, or returns false. */
+function dfsPhase2(cp, ep, sp, depthLeft, depth, lastFace) {
   if (aborted) return false;
   nodes++;
   if (nodes >= nodeLimit) { aborted = true; return false; }
   const h = Math.max(pruneCSP[cp * N_SP + sp], pruneESP[ep * N_SP + sp]);
   if (h > depthLeft) return false;
   if (depthLeft === 0) return cp === 0 && ep === 0 && sp === 0;
-  const lastFace = path2.length ? (path2[path2.length - 1] / 3) | 0 : -1;
-  for (const m of P2_MOVES) {
+  for (let i = 0; i < P2_MOVES.length; i++) {
+    const m = P2_MOVES[i];
     const face = (m / 3) | 0;
     if (face === lastFace) continue;
     if (lastFace >= 0 && face === OPP[lastFace] && face > lastFace) continue;
-    path2.push(m);
-    if (dfsPhase2(cornerMove[cp * 18 + m], udEdgeMove[ep * 18 + m], slicePermMove[sp * 18 + m], depthLeft - 1, path2)) return true;
-    path2.pop();
+    path2Buf[depth] = m;
+    if (dfsPhase2(cornerMove[cp * 18 + m], udEdgeMove[ep * 18 + m], slicePermMove[sp * 18 + m], depthLeft - 1, depth + 1, face)) return true;
     if (aborted) return false;
   }
   return false;
@@ -307,8 +307,7 @@ function solvePhase2(cube, maxDepth, path1) {
   const h = Math.max(pruneCSP[cp * N_SP + sp], pruneESP[ep * N_SP + sp]);
   if (h > maxDepth) return null;
   for (let d = h; d <= maxDepth; d++) {
-    const path2 = [];
-    if (dfsPhase2(cp, ep, sp, d, path2)) return [...path1, ...path2];
+    if (dfsPhase2(cp, ep, sp, d, 0, -1)) return [...path1, ...Array.from(path2Buf.slice(0, d))];
     if (aborted) return null;
   }
   return null;
@@ -319,7 +318,8 @@ function solvePhase2(cube, maxDepth, path1) {
  * tries to finish within totalLimit. The last phase-1 move is never a phase-2 move (a solution whose
  * phase 1 ended with one is the same solution found with that move counted in phase 2).
  */
-function dfsPhase1(cube, twist, flip, slice, depthLeft, totalLimit, path1, out) {
+const path1Buf = new Int8Array(16);
+function dfsPhase1(cube, twist, flip, slice, depthLeft, totalLimit, depth, lastFace, out) {
   if (aborted) return false;
   nodes++;
   if (nodes >= nodeLimit) { aborted = true; return false; }
@@ -329,20 +329,18 @@ function dfsPhase1(cube, twist, flip, slice, depthLeft, totalLimit, path1, out) 
     if (h !== 0) return false;
     // Replay the phase-1 path on the cubie cube to get the phase-2 state.
     let state = cube;
-    for (const m of path1) state = multiply(state, MOVE_CUBES[m]);
-    const sol = solvePhase2(state, totalLimit - path1.length, path1);
+    for (let i = 0; i < depth; i++) state = multiply(state, MOVE_CUBES[path1Buf[i]]);
+    const sol = solvePhase2(state, totalLimit - depth, Array.from(path1Buf.slice(0, depth)));
     if (sol) { out.moves = sol; return true; }
     return false;
   }
-  const lastFace = path1.length ? (path1[path1.length - 1] / 3) | 0 : -1;
   for (let m = 0; m < 18; m++) {
     const face = (m / 3) | 0;
     if (face === lastFace) continue;
     if (lastFace >= 0 && face === OPP[lastFace] && face > lastFace) continue;
     if (depthLeft === 1 && P2_SET.has(m)) continue; // last phase-1 move is not a phase-2 move
-    path1.push(m);
-    if (dfsPhase1(cube, twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m], depthLeft - 1, totalLimit, path1, out)) return true;
-    path1.pop();
+    path1Buf[depth] = m;
+    if (dfsPhase1(cube, twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m], depthLeft - 1, totalLimit, depth + 1, face, out)) return true;
     if (aborted) return false;
   }
   return false;
@@ -357,7 +355,7 @@ function solveWithLimit(cube, limit, budget) {
   const p1dist = Math.max(pruneTS[twist * N_SLICE + slice], pruneFS[flip * N_SLICE + slice]);
   const out = { moves: null };
   for (let d1 = p1dist; d1 <= Math.min(limit, 12); d1++) {
-    if (dfsPhase1(cube, twist, flip, slice, d1, limit, [], out)) return out.moves;
+    if (dfsPhase1(cube, twist, flip, slice, d1, limit, 0, -1, out)) return out.moves;
     if (aborted) return null;
   }
   return null;
@@ -424,7 +422,7 @@ const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 // then the remaining budget shared out to shorten solutions, cube by cube.
 // ---------------------------------------------------------------------------
 const FIRST_BUDGET = 2_000_000;     // nodes per lane to find a first solution
-const IMPROVE_BUDGET = 300_000_000; // nodes shared across the whole set for shortening
+const IMPROVE_BUDGET = 400_000_000; // nodes shared across the whole set for shortening
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
